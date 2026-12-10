@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
 from functools import wraps
 from types import GeneratorType
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 import attrs
@@ -108,6 +108,7 @@ if TYPE_CHECKING:
 Function = base.Function
 PartitionByType = str | Function | ColumnExpr | Sequence[str | Function | ColumnExpr]
 JoinPredicateType = str | ColumnExpr
+MergeValidateMode = Literal["one_to_one", "one_to_many", "many_to_one"]
 DatasetDependencyType = tuple["DatasetRecord", str]
 
 logger = logging.getLogger("datachain")
@@ -2136,6 +2137,23 @@ def _as_nullable_scalar(column: Any) -> Any:
 
 
 @frozen
+class MergeValidation:
+    mode: MergeValidateMode
+    left_keys: tuple[ColumnElement, ...]
+    right_keys: tuple[ColumnElement, ...]
+    on: Any
+    right_on: Any
+
+
+def _uses_sys_id(keys: tuple[ColumnElement, ...]) -> bool:
+    return any(
+        isinstance(el, ColumnClause) and el.name == "sys__id"
+        for key in keys
+        for el in sa.sql.visitors.iterate(key)
+    )
+
+
+@frozen
 class SQLJoin(Step):
     catalog: "Catalog"
     query1: "DatasetQuery"
@@ -2146,6 +2164,7 @@ class SQLJoin(Step):
     rname: str
     left_tags: tuple[tuple[str, str], ...] = ()
     right_tags: tuple[tuple[str, str], ...] = ()
+    validation: MergeValidation | None = None
 
     @staticmethod
     def _split_db_name(name: str) -> tuple[str, str]:
@@ -2173,6 +2192,8 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
+        if self.validation is not None:
+            parts.append(self.validation.mode.encode("utf-8"))
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
@@ -2200,9 +2221,16 @@ class SQLJoin(Step):
         dq: "DatasetQuery",
         temp_tables: list[str],
         tags: tuple[tuple[str, str], ...] = (),
+        materialize: bool = False,
+        preserve_sys_ids: bool = False,
     ) -> sa.Subquery:
         temp_tables_before = len(dq.temp_table_names)
-        query = dq.apply_steps().select()
+        try:
+            query = dq.apply_steps().select()
+        finally:
+            transferred = dq.temp_table_names[temp_tables_before:]
+            del dq.temp_table_names[temp_tables_before:]
+            temp_tables.extend(transferred)
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2211,9 +2239,10 @@ class SQLJoin(Step):
                     for col, tag in tags
                 )
             )
-        temp_tables.extend(dq.temp_table_names[temp_tables_before:])
 
-        if not any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps):
+        if not materialize and not any(
+            isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps
+        ):
             return query.subquery(dq.table.name)
 
         warehouse = self.catalog.warehouse
@@ -2225,7 +2254,7 @@ class SQLJoin(Step):
             warehouse.temp_table_name(), columns=columns
         )
         temp_tables.append(table.name)
-        warehouse.insert_into(table, query)
+        warehouse.insert_into(table, query, preserve_sys_ids=preserve_sys_ids)
         return table.select().subquery(dq.table.name)
 
     def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
@@ -2292,6 +2321,60 @@ class SQLJoin(Step):
             mapped.append(column)
         return mapped
 
+    def _check_unique(
+        self,
+        q1: sa.Subquery,
+        q2: sa.Subquery,
+        keys: tuple[ColumnElement, ...],
+        side: Literal["left", "right"],
+    ) -> None:
+        assert self.validation is not None
+        bound_keys = [self.bind_and_validate_expression(k, q1, q2) for k in keys]
+        source = q1 if side == "left" else q2
+        dup_query = (
+            sa.select(sa.literal(1))
+            .select_from(source)
+            .where(sa.and_(*(k.is_not(None) for k in bound_keys)))
+            .group_by(*bound_keys)
+            .having(sa.func.count() > 1)
+            .limit(1)
+        )
+        with safe_closing(self.catalog.warehouse.db.execute(dup_query)) as rows:
+            if next(iter(rows), None) is not None:
+                from datachain.lib.dc.utils import DatasetMergeError
+
+                raise DatasetMergeError(
+                    self.validation.on,
+                    self.validation.right_on,
+                    f"Merge keys are not unique in {side} dataset; "
+                    f"not a {self.validation.mode} merge",
+                )
+
+    def _prepare_sides(self, temp_tables: list[str]) -> tuple[sa.Subquery, sa.Subquery]:
+        v = self.validation
+        check_l = v is not None and v.mode in ("one_to_one", "one_to_many")
+        check_r = v is not None and v.mode in ("one_to_one", "many_to_one")
+
+        q1 = self.get_query(
+            self.query1,
+            temp_tables,
+            self.left_tags,
+            materialize=check_l,
+            preserve_sys_ids=v is not None and check_l and _uses_sys_id(v.left_keys),
+        )
+        q2 = self.get_query(
+            self.query2,
+            temp_tables,
+            self.right_tags,
+            materialize=check_r,
+            preserve_sys_ids=v is not None and check_r and _uses_sys_id(v.right_keys),
+        )
+        if v is not None and check_l:
+            self._check_unique(q1, q2, v.left_keys, "left")
+        if v is not None and check_r:
+            self._check_unique(q1, q2, v.right_keys, "right")
+        return q1, q2
+
     def apply(
         self,
         query_generator: QueryGenerator,
@@ -2299,8 +2382,7 @@ class SQLJoin(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = self.get_query(self.query1, temp_tables, self.left_tags)
-        q2 = self.get_query(self.query2, temp_tables, self.right_tags)
+        q1, q2 = self._prepare_sides(temp_tables)
 
         q1_columns = _drop_system_columns(q1.c)
         existing_column_names = {c.name for c in q1_columns}
@@ -3174,6 +3256,7 @@ class DatasetQuery:
         rname="right_",
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
+        validation: MergeValidation | None = None,
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3201,6 +3284,7 @@ class DatasetQuery:
                     rname,
                     left_tags,
                     right_tags,
+                    validation=validation,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,

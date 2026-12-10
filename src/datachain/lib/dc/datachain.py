@@ -91,6 +91,8 @@ from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import (
     DatasetQuery,
+    MergeValidateMode,
+    MergeValidation,
     PartitionByType,
     RegenerateSystemColumns,
     UnionSchemaMismatchError,
@@ -132,6 +134,52 @@ DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 # Frozen name for the temp similarity-score column (must be deterministic
 # across runs so chain hashes stay stable for checkpoint reuse).
 SIMILARITY_SCORE_COL_NAME = "sim_a4f74e9a"
+
+MergeValidateType = Literal[
+    "one_to_one", "one_to_many", "many_to_one", "1:1", "1:m", "m:1"
+]
+
+_MERGE_VALIDATE_MODES: dict[str, MergeValidateMode] = {
+    "one_to_one": "one_to_one",
+    "1:1": "one_to_one",
+    "one_to_many": "one_to_many",
+    "1:m": "one_to_many",
+    "many_to_one": "many_to_one",
+    "m:1": "many_to_one",
+}
+
+
+def _normalize_merge_validate(
+    validate: MergeValidateType | None,
+) -> MergeValidateMode | None:
+    if validate is None:
+        return None
+    if not isinstance(validate, str) or validate not in _MERGE_VALIDATE_MODES:
+        allowed = ", ".join(repr(k) for k in _MERGE_VALIDATE_MODES)
+        raise ValueError(
+            f"Invalid validate argument {validate!r}. "
+            f"Expected one of: {allowed}, or None."
+        )
+    return _MERGE_VALIDATE_MODES[validate]
+
+
+def _rebind_merge_keys(
+    keys: Sequence[MergeColType],
+    old_table: Any,
+    new_table: Any,
+) -> list[MergeColType]:
+    def rebind(element, **_kwargs):
+        if isinstance(element, ColumnClause) and element.table is old_table:
+            column = sqlalchemy.column(element.name, element.type)
+            column.table = new_table
+            return column
+        return None
+
+    return [
+        replacement_traverse(key, {}, rebind) if isinstance(key, ColumnExpr) else key
+        for key in keys
+    ]
+
 
 if TYPE_CHECKING:
     import sqlite3
@@ -2403,6 +2451,7 @@ class DataChain:
         inner=False,
         full=False,
         rname="right_",
+        validate: MergeValidateType | None = None,
     ) -> "Self":
         """Merge two chains based on the specified criteria.
 
@@ -2417,6 +2466,12 @@ class DataChain:
             inner (bool): Whether to run inner join or outer join.
             full (bool): Whether to run full outer join.
             rname (str): Name prefix for conflicting signal names.
+            validate: Optional key-uniqueness check run lazily at execution time:
+                `"one_to_one"` / `"1:1"` (checks both sides), `"one_to_many"` /
+                `"1:m"` (checks left), or `"many_to_one"` / `"m:1"` (checks right).
+                Materializes each checked side once (upstream UDFs do not run
+                twice) and raises `DatasetMergeError` if duplicate non-``None`` join
+                keys are found.
 
         Examples:
             ```py
@@ -2431,8 +2486,13 @@ class DataChain:
             ```
         )
         """
+        normalized_validate = _normalize_merge_validate(validate)
+
         if on is None:
             raise DatasetMergeError(["None"], None, "'on' must be specified")
+
+        orig_on = on
+        orig_right_on = right_on
 
         on = _validate_merge_on(on, self)
         if not on:
@@ -2464,20 +2524,14 @@ class DataChain:
         right_table = right_ds._query.table
         if self._query.table.name == right_table.name:
             right_ds = right_ds.clone()
-
-            def rebind_right(element, **_kwargs):
-                if isinstance(element, ColumnClause) and element.table is right_table:
-                    column = sqlalchemy.column(element.name, element.type)
-                    column.table = right_ds._query.table
-                    return column
-                return None
-
-            right_keys = [
-                replacement_traverse(key, {}, rebind_right)
-                if isinstance(key, ColumnExpr)
-                else key
-                for key in right_keys
-            ]
+            old_table = self._query.table if right_on is None else right_table
+            right_keys = _rebind_merge_keys(
+                right_keys, old_table, right_ds._query.table
+            )
+        elif right_on is None:
+            right_keys = _rebind_merge_keys(
+                right_keys, self._query.table, right_ds._query.table
+            )
 
         errors = []
 
@@ -2494,16 +2548,21 @@ class DataChain:
                 if side:
                     errors.append(f"{_get_merge_error_str(col)} in {side}")
 
-        ops = [
-            _resolve(self, left, "left")
-            == _resolve(right_ds, right, "right" if right_on else None)
-            for left, right in zip(on, right_keys, strict=False)
-        ]
+        left_resolved = [_resolve(self, left, "left") for left in on]
+        right_resolved = [_resolve(right_ds, right, "right") for right in right_keys]
 
         if errors:
             raise DatasetMergeError(
                 on, right_on, f"Could not resolve {', '.join(errors)}"
             )
+
+        ops = [
+            left.op("=")(right)
+            if isinstance(left, sqlalchemy.sql.elements.Null)
+            or isinstance(right, sqlalchemy.sql.elements.Null)
+            else left == right
+            for left, right in zip(left_resolved, right_resolved, strict=False)
+        ]
 
         # Note: merge drops sys signals from both sides, make sure to not include it
         # in the resulting schema
@@ -2517,6 +2576,18 @@ class DataChain:
                 if ModelStore.is_pydantic(v)
             )
 
+        validation = (
+            MergeValidation(
+                normalized_validate,
+                tuple(left_resolved),
+                tuple(right_resolved),
+                orig_on,
+                orig_right_on,
+            )
+            if normalized_validate is not None
+            else None
+        )
+
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
@@ -2525,6 +2596,7 @@ class DataChain:
             rname,
             left_tags=_model_tags(signals_schema) if full else (),
             right_tags=_model_tags(right_signals_schema) if not inner else (),
+            validation=validation,
         )
         query.feature_schema = None
         ds = self._evolve(query=query)
