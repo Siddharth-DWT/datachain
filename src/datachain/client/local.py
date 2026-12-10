@@ -132,6 +132,8 @@ class FileClient(Client):
         """
         if not path:
             raise ValueError(f"unsafe file path {path!r}: must not be empty")
+        if "\x00" in path:
+            raise ValueError(f"unsafe file path {path!r}: must not contain NUL bytes")
 
         # On Windows, backslash is a path separator — normalize so the
         # checks below work uniformly.  On Linux/macOS, backslash is a legal

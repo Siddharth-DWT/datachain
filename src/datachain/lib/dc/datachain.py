@@ -53,10 +53,17 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
+    union_arms,
     union_layout,
     unwrap_optional,
 )
-from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileExporter
+from datachain.lib.file import (
+    EXPORT_FILES_MAX_THREADS,
+    File,
+    FileExporter,
+    TreeFile,
+    validate_relpaths,
+)
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.settings import Settings
@@ -3508,7 +3515,7 @@ class DataChain:
         self,
         output: str | os.PathLike[str],
         signal: str = "file",
-        placement: FileExportPlacement = "fullpath",
+        placement: FileExportPlacement | None = None,
         link_type: Literal["copy", "symlink"] = "copy",
         num_threads: int | None = EXPORT_FILES_MAX_THREADS,
         anon: bool | None = None,
@@ -3520,12 +3527,16 @@ class DataChain:
         Args:
             output: Path to the target directory for exporting files.
             signal: Name of the signal to export files from.
-            placement: The method to use for naming exported files.
-                The possible values are: "filename", "etag", "fullpath",
-                "filepath", and "checksum".
+            placement: How to name exported files: ``None``, ``"relpath"``,
+                ``"filename"``, ``"etag"``, ``"fullpath"``, ``"filepath"``, or
+                ``"checksum"``. When ``None`` (default), uses ``"relpath"`` for
+                ``TreeFile`` signals and ``"fullpath"`` for ``File`` signals.
+                For ``"relpath"``, all paths are checked for collisions and
+                path traversal before copying.
                 Example path translations for an object located at
                 ``s3://bucket/data/img.jpg`` and exported to ``./out``:
 
+                - "relpath" -> ``./out/<TreeFile.relpath>`` (requires ``TreeFile``)
                 - "filename" -> ``./out/img.jpg`` (no directories)
                 - "filepath" -> ``./out/data/img.jpg`` (relative path kept)
                 - "fullpath" -> ``./out/bucket/data/img.jpg`` (remote host kept)
@@ -3562,6 +3573,25 @@ class DataChain:
             named = chain._query.filter(C(path_col).isnot(None))
             if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
                 raise ValueError("Files with the same name found")
+
+        if placement in (None, "relpath"):
+            arms, _ = union_arms(
+                chain.signals_schema.get_column_type(signal, with_subtree=True)
+            )
+            may_contain_tree_file = any(
+                inspect.isclass(arm) and issubclass(arm, TreeFile) for arm in arms
+            )
+            if placement == "relpath" and not may_contain_tree_file:
+                raise ValueError("placement='relpath' requires TreeFile")
+
+            if may_contain_tree_file:
+                with closing(chain.to_iter(signal)) as preflight_iter:
+                    relpaths = [
+                        file._get_destination_suffix(placement)
+                        for (file,) in preflight_iter
+                        if isinstance(file, File)
+                    ]
+                validate_relpaths(relpaths, output=output)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}

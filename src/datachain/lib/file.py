@@ -5,8 +5,13 @@ import logging
 import os
 import posixpath
 import re
+import shutil
+import stat
+import sys
+import tempfile
+import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
@@ -56,12 +61,216 @@ _FILE_STATE = {
 
 
 # how to create file path when exporting
-ExportPlacement = Literal["filename", "etag", "fullpath", "checksum", "filepath"]
+ExportPlacement = Literal[
+    "filename", "etag", "fullpath", "checksum", "filepath", "relpath"
+]
 
 FileType = Literal["binary", "text", "image", "video", "audio"]
 EXPORT_FILES_MAX_THREADS = 5
 PARTIAL_READ_BLOCK_SIZE = 1024 * 1024
+CONTENT_DIGEST_CHUNK_SIZE = 1024 * 1024
 TAR_READ_BLOCK_SIZE = 5 * 1024 * 1024
+
+_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _sha256_copy(src: "BinaryIO", sink: "BinaryIO | None" = None) -> str:
+    """Stream *src* in 1 MiB chunks, optionally writing to *sink*, returning SHA-256."""
+    hasher = hashlib.sha256()
+    while chunk := src.read(CONTENT_DIGEST_CHUNK_SIZE):
+        hasher.update(chunk)
+        if sink is not None:
+            sink.write(chunk)
+    return f"sha256:{hasher.hexdigest()}"
+
+
+def _read_process_umask() -> int:
+    if os.name == "nt":
+        return 0
+    umask = os.umask(0o022)
+    os.umask(umask)
+    return umask
+
+
+_PROCESS_UMASK = _read_process_umask()
+
+
+def _atomic_write_local(
+    src: "BinaryIO",
+    dst: str,
+    *,
+    target_mode: int | None = None,
+    digest_check: Callable[[str], None] | None = None,
+) -> None:
+    """Write *src* to a sibling temp file and atomically replace *dst*."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst) or ".", prefix=".dc-")
+    try:
+        try:
+            dst_f = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with dst_f:
+            if digest_check is not None:
+                actual = _sha256_copy(src, dst_f)
+                dst_f.flush()
+                digest_check(actual)
+            else:
+                shutil.copyfileobj(src, dst_f, length=8 * 1024 * 1024)
+                dst_f.flush()
+            if hasattr(os, "fchmod"):
+                mode = (
+                    target_mode
+                    if target_mode is not None
+                    else (0o666 & ~_PROCESS_UMASK)
+                )
+                os.fchmod(dst_f.fileno(), mode)
+        try:
+            os.replace(tmp, dst)
+        except PermissionError:
+            if os.name != "nt" or os.path.islink(dst):
+                raise
+            os.chmod(dst, stat.S_IWRITE)
+            os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _realpath_local(path: str) -> str:
+    """Resolve symlinks and strip Windows ``\\\\?\\`` verbatim prefixes.
+
+    CPython's ``ntpath.realpath`` can leave a ``\\\\?\\`` prefix on the result
+    if another thread creates an intermediate directory between its initial and
+    final ``_getfinalpathname`` calls (``winerror`` changes from 3 to 2), or
+    when a path crosses ``MAX_PATH``.
+    """
+    from datachain.fs.utils import _strip_win_verbatim
+
+    return _strip_win_verbatim(os.path.realpath(path))
+
+
+def _check_parent_within_output(
+    output_abs: str, dst: str, *, out_real: str | None = None
+) -> str:
+    """Reject local destination paths whose parent resolves outside *output_abs*."""
+    from datachain.fs.utils import _strip_win_verbatim, is_subpath
+
+    resolved_out = (
+        _strip_win_verbatim(out_real)
+        if out_real is not None
+        else _realpath_local(output_abs)
+    )
+    parent_real = _realpath_local(os.path.dirname(dst))
+    if os.path.normcase(parent_real) != os.path.normcase(
+        resolved_out
+    ) and not is_subpath(resolved_out, parent_real):
+        raise ValueError(f"symlink escape detected in output directory: {dst!r}")
+    return parent_real
+
+
+def _record_relpath_key(
+    key: str,
+    relpath: str,
+    seen: dict[str, str],
+    dirs: set[str],
+) -> None:
+    if key in seen:
+        raise ValueError(f"relpath collision: {seen[key]!r} vs {relpath!r}")
+    if key in dirs:
+        raise ValueError(f"file-vs-directory relpath conflict: {relpath!r}")
+    parts = key.split("/")
+    for i in range(1, len(parts)):
+        prefix = "/".join(parts[:i])
+        if prefix in seen:
+            raise ValueError(
+                f"file-vs-directory relpath conflict: {relpath!r} vs {seen[prefix]!r}"
+            )
+        dirs.add(prefix)
+    seen[key] = relpath
+
+
+def _is_case_insensitive_dir(path: str) -> bool:
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if os.path.isdir(probe):
+        try:
+            fd, tmp_path = tempfile.mkstemp(dir=probe, prefix=".dc-Case-")
+            os.close(fd)
+            try:
+                swapped = os.path.join(probe, os.path.basename(tmp_path).swapcase())
+                return os.path.exists(swapped) and os.path.samefile(tmp_path, swapped)
+            finally:
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+    return os.name == "nt" or sys.platform == "darwin"
+
+
+def _relpath_key(path: str, *, case_insensitive: bool) -> str:
+    normalized = unicodedata.normalize("NFC", path)
+    return normalized.casefold() if case_insensitive else normalized
+
+
+def validate_relpaths(
+    relpaths: Iterable[str],
+    output: str | os.PathLike[str] | None = None,
+    *,
+    case_insensitive: bool | None = None,
+) -> None:
+    """Preflight-validate destination paths before export."""
+    from datachain.client.fsspec import Client
+    from datachain.client.local import FileClient
+
+    output_abs: str | None = None
+    out_real: str | None = None
+    if output is not None:
+        output_str = stringify_path(output)
+        if Client.get_implementation(output_str) is FileClient:
+            output_abs = os.path.abspath(
+                FileClient.FS_CLASS._strip_protocol(output_str)
+            )
+            out_real = _realpath_local(output_abs)
+            if case_insensitive is None:
+                case_insensitive = _is_case_insensitive_dir(out_real)
+        elif case_insensitive is None:
+            case_insensitive = False
+    elif case_insensitive is None:
+        case_insensitive = False
+
+    seen: dict[str, str] = {}
+    dirs: set[str] = set()
+    resolved_seen: dict[str, str] = {}
+    resolved_dirs: set[str] = set()
+    for relpath in relpaths:
+        FileClient.validate_file_path(relpath)
+        canonical = relpath.replace("\\", "/") if os.name == "nt" else relpath
+        key = _relpath_key(canonical, case_insensitive=case_insensitive)
+        _record_relpath_key(key, relpath, seen, dirs)
+        if output_abs is not None:
+            assert out_real is not None
+            dst_rel = canonical.replace("/", os.sep) if os.name == "nt" else canonical
+            dst = os.path.join(output_abs, dst_rel)
+            parent_real = _check_parent_within_output(
+                output_abs, dst, out_real=out_real
+            )
+            filename = canonical.rsplit("/", 1)[-1]
+            if os.path.normcase(parent_real) == os.path.normcase(out_real):
+                resolved_rel = filename
+            else:
+                rel_parent = os.path.relpath(parent_real, out_real)
+                if os.name == "nt":
+                    rel_parent = rel_parent.replace("\\", "/")
+                resolved_rel = f"{rel_parent}/{filename}"
+            resolved_key = _relpath_key(resolved_rel, case_insensitive=case_insensitive)
+            _record_relpath_key(resolved_key, relpath, resolved_seen, resolved_dirs)
 
 
 class FileExporter(NodesThreadPool):
@@ -70,7 +279,7 @@ class FileExporter(NodesThreadPool):
     def __init__(
         self,
         output: str | os.PathLike[str],
-        placement: ExportPlacement,
+        placement: ExportPlacement | None,
         use_cache: bool,
         link_type: Literal["copy", "symlink"],
         max_threads: int = EXPORT_FILES_MAX_THREADS,
@@ -94,13 +303,16 @@ class FileExporter(NodesThreadPool):
     def do_task(self, file: "File | None"):
         # a union arm may be a non-File value (e.g. Union[File, str]); skip it
         if isinstance(file, File):
+            resolved_placement = file._resolve_placement(self.placement)
             # a local disk cannot hold an empty path segment
-            if self.is_local and "//" in file._get_destination_suffix(self.placement):
+            if self.is_local and "//" in file._get_destination_suffix(
+                resolved_placement
+            ):
                 logger.warning("File '%s' not exported: path has '//'", file.path)
             else:
                 file.export(
                     self.output,
-                    self.placement,
+                    resolved_placement,
                     self.use_cache,
                     link_type=self.link_type,
                     client_config=self.client_config,
@@ -407,6 +619,29 @@ class File(DataModel):
         file._set_stream(self._catalog, caching_enabled=self._caching_enabled)
         return file
 
+    def as_tree_file(
+        self,
+        relpath: str,
+        *,
+        mode: int | None = None,
+        digest: str | None = None,
+    ) -> "TreeFile":
+        """Convert this file to a `TreeFile`.
+
+        Args:
+            relpath: Relative path inside an exported directory tree.
+            mode: Optional POSIX file mode (e.g. ``0o755``, ``0o644``).
+            digest: Optional ``"sha256:<64 hex chars>"`` content digest.
+        """
+        data = {k: getattr(self, k) for k in File.model_fields}
+        file = TreeFile(**data, relpath=relpath, mode=mode, digest=digest)
+        file._set_stream(
+            self._catalog,
+            caching_enabled=self._caching_enabled,
+            download_cb=self._download_cb,
+        )
+        return file
+
     @classmethod
     def upload(
         cls,
@@ -629,6 +864,8 @@ class File(DataModel):
         with client.open_for_write(
             full_path, fs_mode, write_cfg, binary_kwargs
         ) as raw_handle:
+            if isinstance(self, TreeFile):
+                self.digest = None
             with self._wrap_text(
                 raw_handle,
                 mode,
@@ -842,35 +1079,43 @@ class File(DataModel):
             write_options=write_options,
         )
         with self.open(mode="rb") as src:
-            backing = (
-                VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
-                if self.location
-                else self
-            )
-            source = backing.get_local_path()
             local_destination = (
                 client.fs._strip_protocol(client.get_uri(rel_path))
                 if client.PREFIX == "file://"
                 else None
             )
-            if local_destination is not None and (
-                (source is not None and self._same_file(source, local_destination))
-                or (
-                    (source is None or self.location)
-                    and backing._is_local_file(local_destination)
-                )
-            ):
-                if self.location:
-                    raise FileError(
-                        "Cannot overwrite a virtual file's backing file",
-                        self.source,
-                        self.path,
-                    )
+            if local_destination is not None:
+                if not self._local_target_is_source(local_destination):
+                    client.validate_file_path(rel_path)
+                    parent = os.path.dirname(local_destination)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    _atomic_write_local(src, local_destination)
                 result = client.get_file_info(rel_path)
             else:
                 result = client.upload(src, rel_path, write_config=write_config)
         result._set_stream(self._catalog)
         return result
+
+    def _local_target_is_source(self, local_dst: str) -> bool:
+        if not self.location and os.path.islink(local_dst):
+            return False
+        backing = (
+            VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
+            if self.location
+            else self
+        )
+        source = backing.get_local_path()
+        same = (source is not None and self._same_file(source, local_dst)) or (
+            (source is None or self.location) and backing._is_local_file(local_dst)
+        )
+        if same and self.location:
+            raise FileError(
+                "Cannot overwrite a virtual file's backing file",
+                self.source,
+                self.path,
+            )
+        return bool(same)
 
     def _resolve_destination(
         self, destination: str, client_config: dict | None = None
@@ -881,8 +1126,11 @@ class File(DataModel):
         uri = path_to_fsspec_uri(destination)
         client_cls = FSClient.get_implementation(uri)
         storage, rel_path = client_cls.split_url(uri)
+        storage_uri = client_cls.storage_uri(storage)
+        base_cfg = self._catalog.client_config_for(storage_uri)  # type: ignore[union-attr]
+        merged_cfg = {**base_cfg, **(client_config or {})}
         client = self._catalog.get_client(  # type: ignore[union-attr]
-            client_cls.storage_uri(storage), **(client_config or {})
+            storage_uri, **merged_cfg
         )
         return client, rel_path
 
@@ -895,6 +1143,13 @@ class File(DataModel):
     def _same_file(source: str, destination: str) -> bool:
         try:
             return os.path.samefile(source, destination)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _same_lstat(source: str, destination: str) -> bool:
+        try:
+            return os.path.samestat(os.lstat(source), os.lstat(destination))
         except OSError:
             return False
 
@@ -911,12 +1166,19 @@ class File(DataModel):
         else:
             raise OSError(errno.EXDEV, "can't link across filesystems")
 
-        return os.symlink(source, destination)
+        if isinstance(self, TreeFile) and self.digest is not None:
+            with open(source, "rb") as fh:
+                self._check_digest(_sha256_copy(fh))
+        if self._same_lstat(source, destination):
+            return
+        if os.path.islink(destination):
+            os.unlink(destination)
+        os.symlink(source, destination)
 
     def export(
         self,
         output: str | os.PathLike[str],
-        placement: ExportPlacement = "fullpath",
+        placement: ExportPlacement | None = None,
         use_cache: bool = True,
         link_type: Literal["copy", "symlink"] = "copy",
         client_config: dict | None = None,
@@ -935,7 +1197,10 @@ class File(DataModel):
                 prefix fsspec URI (``s3://…``, ``gs://…``, ``az://…``).
             placement: How to build the path under *output*:
 
-                - ``"fullpath"`` (default) — ``output/bucket/dir/file.txt``
+                - ``None`` (default) — ``"relpath"`` for ``TreeFile``,
+                  ``"fullpath"`` for base ``File``
+                - ``"relpath"`` — ``output/<TreeFile.relpath>`` (requires ``TreeFile``)
+                - ``"fullpath"`` — ``output/bucket/dir/file.txt``
                 - ``"filepath"`` — ``output/dir/file.txt``
                 - ``"filename"`` — ``output/file.txt``
                 - ``"etag"`` — ``output/<etag>.txt``
@@ -975,7 +1240,8 @@ class File(DataModel):
 
         self._caching_enabled = use_cache
 
-        suffix = self._get_destination_suffix(placement)
+        resolved_placement = self._resolve_placement(placement)
+        suffix = self._get_destination_suffix(resolved_placement)
         output_str = stringify_path(output)
         client, _ = self._resolve_destination(output_str, client_config)
 
@@ -996,6 +1262,12 @@ class File(DataModel):
 
             try:
                 client.validate_file_path(suffix)
+                if resolved_placement == "relpath":
+                    dst_os = suffix.replace("/", os.sep) if os.name == "nt" else suffix
+                    _check_parent_within_output(
+                        os.path.abspath(output_os),
+                        os.path.join(os.path.abspath(output_os), dst_os),
+                    )
             except ValueError as exc:
                 raise FileError(str(exc), stringify_path(output), suffix) from None
 
@@ -1005,7 +1277,11 @@ class File(DataModel):
                     stringify_path(output),
                     dst,
                 )
-            if link_type == "symlink" and self._is_local_file(dst):
+            if (
+                link_type == "symlink"
+                and not os.path.islink(dst)
+                and self._is_local_file(dst)
+            ):
                 link_type = "copy"
         else:
             # For cloud exports, simply join the output prefix and suffix.
@@ -1014,25 +1290,27 @@ class File(DataModel):
 
         client.fs.makedirs(posixpath.dirname(dst), exist_ok=True)
 
-        if link_type == "symlink":
+        if link_type == "symlink" and client.PREFIX == "file://":
             try:
                 return self._symlink_to(dst)
             except OSError as exc:
                 if exc.errno not in (errno.ENOTSUP, errno.EXDEV, errno.ENOSYS):
                     raise
 
+        write_kwargs: dict[str, Any] = {
+            "content_type": content_type,
+            "content_disposition": content_disposition,
+            "cache_control": cache_control,
+            "content_encoding": content_encoding,
+            "metadata": metadata,
+            "write_options": write_options,
+        }
+        if isinstance(self, TreeFile):
+            self._export_copy(client, dst, client_config, write_kwargs)
+            return
+
         # copy as stored; subclass save() overrides may re-encode
-        File.save(
-            self,
-            dst,
-            client_config=client_config,
-            content_type=content_type,
-            content_disposition=content_disposition,
-            cache_control=cache_control,
-            content_encoding=content_encoding,
-            metadata=metadata,
-            write_options=write_options,
-        )
+        File.save(self, dst, client_config=client_config, **write_kwargs)
 
     def _set_stream(
         self,
@@ -1170,23 +1448,36 @@ class File(DataModel):
         self._fs_path_cache = (self.source, self.path, result)
         return result
 
-    def _get_destination_suffix(self, placement: ExportPlacement) -> str:
+    def _resolve_placement(self, placement: ExportPlacement | None) -> ExportPlacement:
+        if placement is None:
+            return "relpath" if isinstance(self, TreeFile) else "fullpath"
+        return placement
+
+    def _get_destination_suffix(self, placement: ExportPlacement | None = None) -> str:
         """Return the relative suffix used when exporting to an output prefix."""
-        if placement == "filename":
+        resolved = self._resolve_placement(placement)
+        if resolved == "filename":
             path = self.name
-        elif placement == "etag":
+        elif resolved == "etag":
             path = f"{self.etag}{self.get_file_suffix()}"
-        elif placement == "fullpath":
+        elif resolved == "fullpath":
             path = self.path
             source = urlparse(self.source)
             if source.scheme and source.scheme != "file":
                 path = posixpath.join(source.netloc, path.lstrip("/"))
-        elif placement == "filepath":
+        elif resolved == "filepath":
             path = self.path
-        elif placement == "checksum":
+        elif resolved == "relpath":
+            if not isinstance(self, TreeFile):
+                raise ValueError("placement='relpath' requires TreeFile")
+            from datachain.client.local import FileClient
+
+            FileClient.validate_file_path(self.relpath)
+            return self.relpath.replace("\\", "/") if os.name == "nt" else self.relpath
+        elif resolved == "checksum":
             raise NotImplementedError("Checksum placement not implemented yet")
         else:
-            raise ValueError(f"Unsupported file export placement: {placement}")
+            raise ValueError(f"Unsupported file export placement: {resolved}")
 
         # Always treat the computed suffix as relative for joining.
         # This prevents `posixpath.join()` from dropping the output prefix when
@@ -1201,6 +1492,14 @@ class File(DataModel):
         if self.location:
             fingerprint += f"/{self.location}"
         return sha256(fingerprint.encode()).hexdigest()
+
+    def content_digest(self) -> str:
+        """Return the file's SHA-256 content digest as ``"sha256:<hex>"``.
+
+        Hashes file bytes rather than metadata (unlike :meth:`get_hash`).
+        """
+        with File.open(self, mode="rb") as stream:
+            return _sha256_copy(stream)
 
     def resolve(self) -> "Self":
         """
@@ -1227,12 +1526,7 @@ class File(DataModel):
             ) from e
 
         try:
-            converted_info = client.get_file_info(self.path)
-            # get_file_info always returns a base File; re-wrap as type(self)
-            # so resolve() preserves the subclass (TextFile, ImageFile, …).
-            res = type(self)(**converted_info.model_dump())
-            res._set_stream(self._catalog)
-            return res
+            updates = client.get_file_info(self.path).model_dump()
         except (FileNotFoundError, PermissionError, OSError) as e:
             logger.warning(
                 "Error when resolving %s/%s: %s",
@@ -1240,17 +1534,28 @@ class File(DataModel):
                 self.path,
                 str(e),
             )
+            updates = {
+                "path": self.path,
+                "source": self.source,
+                "size": 0,
+                "etag": "",
+                "version": "",
+                "is_latest": True,
+                "last_modified": TIME_ZERO,
+                "location": None,
+            }
 
-        res = type(self)(
-            path=self.path,
-            source=self.source,
-            size=0,
-            etag="",
-            version="",
-            is_latest=True,
-            last_modified=TIME_ZERO,
+        if isinstance(self, TreeFile) and (
+            updates["etag"] != self.etag or updates["version"] != self.version
+        ):
+            updates["digest"] = None
+
+        res = self.model_copy(update=updates)
+        res._set_stream(
+            self._catalog,
+            caching_enabled=self._caching_enabled,
+            download_cb=self._download_cb,
         )
-        res._set_stream(self._catalog)
         return res
 
     def rebase(
@@ -1334,6 +1639,105 @@ class FileRow(NamedTuple):
 
 
 as_file_row = partial(tuple.__new__, FileRow)  # skips FileRow's argument handling
+
+
+class TreeFile(File):
+    """`File` subclass for files in a structured directory tree.
+
+    `DataChain.to_storage` defaults to ``placement="relpath"``, writing each
+    file to ``<output>/<relpath>``. If ``digest`` is set, export verifies the
+    SHA-256 checksum and raises ``FileError`` on mismatch.
+
+    Attributes:
+        relpath (str): Relative destination path inside an exported tree.
+        mode (int | None): Optional POSIX mode (e.g. ``0o755``), applied on
+            local POSIX exports.
+        digest (str | None): Optional ``"sha256:<hex>"`` digest. Cleared when
+            ``resolve()`` sees a new ``etag``/``version`` or on write open.
+    """
+
+    relpath: str = Field(default="")
+    mode: int | None = Field(default=None)
+    digest: str | None = Field(default=None)
+
+    _hidden_fields: ClassVar[list[str]] = [*File._hidden_fields, "mode"]
+
+    @field_validator("digest")
+    @classmethod
+    def validate_digest(cls, v: str | None) -> str | None:
+        if v is not None and not _SHA256_DIGEST_RE.match(v):
+            raise ValueError(
+                "TreeFile.digest must match 'sha256:<64 lowercase hex chars>', "
+                f"got: {v!r}"
+            )
+        return v
+
+    def content_digest(self) -> str:
+        """Return the ``"sha256:<hex>"`` content digest.
+
+        Reuses ``self.digest`` only when the file is pinned to an immutable
+        storage version; otherwise streams and hashes the file bytes.
+        """
+        if self.digest is not None and self.source:
+            from datachain.client.fsspec import Client
+
+            if Client.get_implementation(self.source).is_pinned(self):
+                return self.digest
+        return super().content_digest()
+
+    def _check_digest(self, actual: str) -> None:
+        if self.digest is not None and actual != self.digest:
+            raise FileError(
+                f"Digest mismatch: expected {self.digest}, got {actual}",
+                self.source,
+                self.path,
+            )
+
+    def _export_copy(
+        self,
+        client: "Client",
+        dst: str,
+        client_config: dict | None,
+        write_kwargs: dict[str, Any],
+    ) -> None:
+        if client.PREFIX != "file://":
+            if self.digest is None:
+                File.save(self, dst, client_config=client_config, **write_kwargs)
+                return
+            with tempfile.TemporaryFile() as buf:
+                with File.open(self, mode="rb") as src:
+                    self._check_digest(_sha256_copy(src, buf))
+                buf.seek(0)
+                dst_client, rel_path = self._resolve_destination(dst, client_config)
+                dst_client.upload(
+                    buf, rel_path, write_config=WriteConfig(**write_kwargs)
+                )
+            return
+
+        if self._local_target_is_source(dst):
+            if self.digest is not None:
+                self._check_digest(File.content_digest(self))
+            return
+
+        target_mode: int | None = None
+        if os.name != "nt":
+            if self.mode is not None:
+                target_mode = self.mode & 0o777
+            else:
+                try:
+                    st = os.lstat(dst)
+                    if stat.S_ISREG(st.st_mode):
+                        target_mode = stat.S_IMODE(st.st_mode)
+                except FileNotFoundError:
+                    pass
+
+        with File.open(self, mode="rb") as src:
+            _atomic_write_local(
+                src,
+                dst,
+                target_mode=target_mode,
+                digest_check=self._check_digest if self.digest is not None else None,
+            )
 
 
 class TextFile(File):
